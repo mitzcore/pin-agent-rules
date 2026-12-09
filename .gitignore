@@ -1,3 +1,7 @@
 __pycache__/
 .pytest_cache/
 dist/
+.cache/
+bench/.cache/
+bench/results/**/*-fake*
+bench/results/REPORT-fake.md
