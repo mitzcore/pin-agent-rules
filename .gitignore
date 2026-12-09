@@ -5,3 +5,4 @@ dist/
 bench/.cache/
 bench/results/**/*-fake*
 bench/results/REPORT-fake.md
+bench/results/figures-fake/

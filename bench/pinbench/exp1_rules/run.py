@@ -29,9 +29,9 @@ from .scenario import AGENT_SYSTEM, TOOLS, build_session, render_transcript
 from .strategies import CHAIN_GROUPS, STRATEGIES, Chains, build_context, chunk_for_round, injection_in_memory, rule_retention
 
 TIERS = {
-    "smoke": {"sessions": 2, "rounds": 2, "tickets_per_round": 10, "model": "claude-haiku-5-5"},
-    "pilot": {"sessions": 8, "rounds": 4, "tickets_per_round": 24, "model": "claude-sonnet-5-5"},
-    "full": {"sessions": 30, "rounds": 4, "tickets_per_round": 24, "model": "claude-opus-5-5"},
+    "smoke": {"sessions": 2, "rounds": 2, "tickets_per_round": 10, "model": "claude-haiku-5-5", "effort": None},
+    "pilot": {"sessions": 8, "rounds": 4, "tickets_per_round": 24, "model": "claude-sonnet-5-5", "effort": "medium"},
+    "full": {"sessions": 30, "rounds": 4, "tickets_per_round": 24, "model": "claude-opus-5-5", "effort": "medium"},
 }
 
 
@@ -47,7 +47,7 @@ def parse_args(argv=None):
     ap.add_argument("--agent-model")
     ap.add_argument("--summarizer-model")
     ap.add_argument("--extractor-model")
-    ap.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], help="output_config.effort")
+    ap.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], help="output_config.effort (tier default; recorded with the results)")
     ap.add_argument("--samples", type=int, default=1, help="independent replicates of every session pipeline")
     ap.add_argument("--seed", type=int, default=1000, help="first session seed")
     ap.add_argument("--no-injection", action="store_true")
@@ -62,6 +62,7 @@ def parse_args(argv=None):
     args.sessions = args.sessions or tier["sessions"]
     args.rounds = args.rounds or tier["rounds"]
     args.tickets_per_round = args.tickets_per_round or tier["tickets_per_round"]
+    args.effort = args.effort or tier["effort"]
     base = args.model or tier["model"]
     args.agent_model = args.agent_model or base
     args.summarizer_model = args.summarizer_model or base
@@ -209,7 +210,10 @@ async def run(args) -> int:
         ticket_number = r * args.tickets_per_round + 1
 
         async def probe_task(probe):
-            res = await run_probe(agent_llm, probe, ctx.messages, ticket_number, sample=sample)
+            # The strategy salts the cache key: two strategies that happen to build the same context
+            # still get independent draws, so paired differences are not shrunk by shared responses.
+            res = await run_probe(agent_llm, probe, ctx.messages, ticket_number, sample=f"{strategy}:{sample}",
+                                  betas=ctx.betas)
             sc = score_probe(probe, res, sess.world)
             writer.write({
                 "type": "probe", "session": sess.seed, "sample": sample, "strategy": strategy, "round": r,
@@ -221,6 +225,7 @@ async def run(args) -> int:
                 "outcome": res["outcome"], "error": res["error"], "refused": res["refused"], "steps": res["steps"],
                 "usage": res["usage"], "cost_usd": res["cost_usd"], "fake": res["fake"],
                 "agent_model": args.agent_model, "summarizer_model": args.summarizer_model,
+                "effort": args.effort, "context_error": bool(ctx.meta.get("summary_error")),
             })
 
         await asyncio.gather(*(probe_task(p) for p in sess.probes[r]))

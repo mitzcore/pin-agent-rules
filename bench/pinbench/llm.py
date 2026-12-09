@@ -272,6 +272,10 @@ class FakeLLM:
         handler = self.handlers.get(role)
         if handler is None:
             raise KeyError(f"FakeLLM has no handler for role {role!r}")
+        # The real API refuses a compaction block unless the request names its beta. Fail the same way.
+        if not betas and any(isinstance(m["content"], list) and any(
+                isinstance(c, dict) and c.get("type") == "compaction" for c in m["content"]) for m in messages):
+            raise ValueError("400: a compaction block was sent without the compaction beta header")
         out = handler(system, messages, tools)
         chars = len(system) + sum(len(json.dumps(m["content"])) for m in messages)
         if isinstance(out, dict):  # a handler that shapes the whole response (e.g. a compaction block)

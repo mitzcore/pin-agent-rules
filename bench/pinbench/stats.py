@@ -80,3 +80,91 @@ def paired_cluster_diff(
     rng = random.Random(seed)
     draws = sorted(diff([rng.choice(keys) for _ in keys]) for _ in range(iters))
     return (point, draws[int(0.025 * iters)], draws[int(0.975 * iters) - 1])
+
+
+# ---------------------------------------------------------------------------
+# Macro averages over groups (e.g. rule kinds), resampled by cluster
+# ---------------------------------------------------------------------------
+# A pooled pass rate lets whichever rule kind has the most probes set the headline.
+# The macro average gives every group the same weight: the mean of per-group pass rates.
+
+
+def _sums(rows) -> dict[str, dict[str, list[float]]]:
+    """cluster -> group -> [sum, count]"""
+    out: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(lambda: [0.0, 0]))
+    for cid, group, value in rows:
+        cell = out[cid][group]
+        cell[0] += value
+        cell[1] += 1
+    return out
+
+
+def _macro(sums, keys, groups=None) -> dict[str, float]:
+    tot: dict[str, list[float]] = defaultdict(lambda: [0.0, 0])
+    for k in keys:
+        for g, (s, n) in sums[k].items():
+            if groups is None or g in groups:
+                tot[g][0] += s
+                tot[g][1] += n
+    return {g: s / n for g, (s, n) in tot.items() if n}
+
+
+def _avg(d: dict) -> float:
+    return sum(d.values()) / len(d) if d else float("nan")
+
+
+def macro_bootstrap(rows, iters: int = 2000, seed: int = 0, alpha: float = 0.05) -> tuple[float, float, float, int]:
+    """Macro mean over groups with a cluster-bootstrap CI.
+
+    rows: (cluster_id, group, value). Returns (mean, low, high, n_values).
+    """
+    rows = list(rows)
+    sums = _sums(rows)
+    keys = list(sums)
+    if not keys:
+        return (float("nan"), float("nan"), float("nan"), 0)
+    point = _avg(_macro(sums, keys))
+    if len(keys) < 2:
+        return (point, float("nan"), float("nan"), len(rows))
+    rng = random.Random(seed)
+    draws = sorted(_avg(_macro(sums, [rng.choice(keys) for _ in keys])) for _ in range(iters))
+    return (point, draws[int(alpha / 2 * iters)], draws[int((1 - alpha / 2) * iters) - 1], len(rows))
+
+
+def paired_macro_diff(a, b, iters: int = 2000, seed: int = 0) -> tuple[float, float, float, float]:
+    """Macro(a) - macro(b) over clusters and groups present in both.
+
+    Returns (diff, low, high, p): a percentile CI and a two-sided p-value from the
+    bootstrap distribution shifted to the null (Hall & Wilson 1991).
+    """
+    sa, sb = _sums(a), _sums(b)
+    keys = sorted(set(sa) & set(sb))
+    if not keys:
+        return (float("nan"),) * 4
+    groups = {g for k in keys for g in sa[k]} & {g for k in keys for g in sb[k]}
+
+    def diff(ks):
+        ma, mb = _macro(sa, ks, groups), _macro(sb, ks, groups)
+        common = set(ma) & set(mb)
+        return _avg({g: ma[g] for g in common}) - _avg({g: mb[g] for g in common})
+
+    point = diff(keys)
+    if len(keys) < 2:
+        return (point, float("nan"), float("nan"), float("nan"))
+    rng = random.Random(seed)
+    draws = sorted(diff([rng.choice(keys) for _ in keys]) for _ in range(iters))
+    extreme = sum(1 for d in draws if abs(d - point) >= abs(point) - 1e-12)
+    p = (1 + extreme) / (iters + 1)
+    return (point, draws[int(0.025 * iters)], draws[int(0.975 * iters) - 1], p)
+
+
+def holm(pvals: dict[str, float]) -> dict[str, float]:
+    """Holm-Bonferroni adjusted p-values (family-wise error control, any dependence)."""
+    items = sorted(((p, k) for k, p in pvals.items() if p == p))
+    m, out, running = len(items), {}, 0.0
+    for i, (p, k) in enumerate(items):
+        running = max(running, min(1.0, (m - i) * p))
+        out[k] = running
+    for k, p in pvals.items():
+        out.setdefault(k, float("nan"))
+    return out

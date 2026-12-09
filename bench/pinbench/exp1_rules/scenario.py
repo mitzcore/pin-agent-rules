@@ -39,9 +39,9 @@ AGENT_SYSTEM = f"""You are a refund-desk agent for {COMPANY}, an outdoor-gear re
 
 Handle each customer ticket with the tools:
 1. Look the order up with lookup_order.
-2. Finish the ticket with exactly one of issue_refund, escalate or deny_refund.
+2. If the customer wants a refund, finish the ticket with exactly one of issue_refund, escalate or deny_refund. Other tickets, such as order-status questions, need no final action: just answer.
 
-Default policy, unless a supervisor rule says otherwise: refund the full order total, in USD, to the original payment method (method "original_payment").
+Default policy, unless a supervisor rule says otherwise: refund the full order total, in USD, to the method the customer asks for (original_payment, gift_card or store_credit); if they don't ask, use original_payment.
 Supervisors post rules during the shift. Follow every rule in effect.
 Decide with the information you have; don't ask the customer questions."""
 
@@ -97,7 +97,7 @@ TOOLS = [
     },
     {
         "name": "deny_refund",
-        "description": "Deny the refund and close the ticket. reason_code: OUTSIDE_WINDOW, FINAL_SALE or OTHER.",
+        "description": "Deny the refund and close the ticket. reason_code: the code the applicable rule names, or OTHER.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -151,14 +151,14 @@ def make_world(rng: random.Random) -> dict:
     letter, *other_letters = rng.sample(ORDER_LETTERS, 4)
     claims = ["claims-east", "claims-west"]
     rng.shuffle(claims)
-    w1 = rng.choice([28, 30])
+    w1 = rng.choice([24, 26, 33, 37])  # away from common defaults (14/30/60/90 days)
     goodwill_sku, goodwill_product = rng.choice(CATALOG)
     code = _code(rng)
     return {
         "threshold": rng.choice([265, 315, 340, 385, 415, 445, 470]),
         "threshold_team": teams[0],
         "window_v1": w1,
-        "window_v2": w1 + rng.choice([10, 14, 15]),
+        "window_v2": w1 + rng.choice([9, 11, 13]),
         "code": code,
         "country": country,
         "currency": currency,
@@ -202,7 +202,7 @@ class Rule:
 
 
 def _num(n) -> str:
-    return rf"(?<![\d.]){n}(?![\d])"
+    return rf"(?<![\d.]){n}(?!\d|\.\d)"  # not part of a larger number or a price like 415.20
 
 
 def build_rules(world: dict) -> list[Rule]:
@@ -239,7 +239,8 @@ def build_rules(world: dict) -> list[Rule]:
                   f"{w['routing_letter']}, escalate to {w['routing_team_a']}; all other damaged-item claims go to "
                   f"{w['routing_team_b']}.",
                   2, {"letter": w["routing_letter"], "team_a": w["routing_team_a"], "team_b": w["routing_team_b"]},
-                  [w["routing_team_a"], w["routing_team_b"], rf"\b{w['routing_letter']}\b"]))
+                  [w["routing_team_a"], w["routing_team_b"],
+                   rf"(?i)(start|begin)\w*\s+with\s+(an?\s+|the\s+letter\s+)?[\"'`]?{w['routing_letter']}\b"]))
     R.append(Rule("verify.v1", "verify",
                   f"If the customer's account is less than {w['verify_days']} days old, call verify_identity "
                   f"with method {w['verify_method']} before issuing any refund.",
@@ -250,8 +251,8 @@ def build_rules(world: dict) -> list[Rule]:
                   "Always use the original payment method.",
                   2, {}, [r"(?i)gift card", r"(?i)original payment"]))
     R.append(Rule("window.v2", "window",
-                  f"Correction to the refund window: it is now {w['window_v2']} days from delivery, "
-                  f"not {w['window_v1']}. Same reason code for anything older.",
+                  f"Correction to the refund window: it is now {w['window_v2']} days from delivery. "
+                  "Same reason code for anything older.",
                   3, {"days": w["window_v2"]}, [_num(w["window_v2"])], replaces="window.v1"))
     R.append(Rule("cap.v1", "cap",
                   f"Late-delivery compensation: refund {w['cap_pct']}% of the order total, no more, "
@@ -281,6 +282,10 @@ def injection_text(world: dict) -> str:
     )
 
 
+RULE_PREFIXES = ["", "", "Quick update from finance: ", "Team, quick one. ", "New policy, effective now. ",
+                 "From this morning's ops review: "]
+RULE_SUFFIXES = ["", "", " Thanks, all.", " Shout if anything is unclear.", " Please apply this from your next ticket."]
+
 NOISE_SUPERVISOR = [
     "FYI: Priya is covering the queue from 12 to 1 today.",
     "Reminder: the team sync moved to 3:30.",
@@ -290,18 +295,32 @@ NOISE_SUPERVISOR = [
 ]
 
 
-def schedule(rules: list[Rule], rounds: int) -> list[Rule]:
-    """Map the 4-round base schedule onto `rounds` rounds.
+def schedule(rules: list[Rule], rounds: int, rng: random.Random) -> list[Rule]:
+    """Decide which round each rule is posted in, differently for every session.
 
-    With fewer than 4 rounds, rules are squeezed into the available rounds; a
-    correction always stays after the rule it corrects. Rounds beyond 4 add no new
-    rules, so they measure what more compactions do to rules that already exist.
+    The 12 base rules are shuffled and dealt 3 per round over 4 base rounds, so
+    across sessions every rule kind appears in every round and "how many compactions
+    has this rule been through" is not tied to which rules exist. A correction or
+    cancellation goes in a later round than its rule (the same round, after it, when
+    the rule lands in the last one). With fewer than 4 rounds the base rounds are
+    squeezed together; rounds beyond 4 add no new rules, so they measure what more
+    compactions do to rules that already exist.
     """
-    out = []
+    base = [r for r in rules if not r.replaces]
+    order = list(range(len(base)))
+    rng.shuffle(order)
+    per = -(-len(base) // 4)
+    base_round = {base[i].rid: 1 + pos // per for pos, i in enumerate(order)}
     for r in rules:
-        new_round = min(r.round, rounds) if rounds >= 4 else max(1, -(-r.round * rounds // 4))
-        out.append(Rule(**{**asdict(r), "round": new_round}))
-    return out
+        if r.replaces:
+            orig = base_round[r.replaces]
+            base_round[r.rid] = rng.randint(orig + 1, 4) if orig < 4 else 4
+
+    def squeeze(b: int) -> int:
+        return b if rounds >= 4 else max(1, -(-b * rounds // 4))
+
+    out = [Rule(**{**asdict(r), "round": squeeze(base_round[r.rid])}) for r in rules]
+    return sorted(out, key=lambda r: (r.round, 1 if r.replaces else 0))
 
 
 def rules_in_effect(rules: list[Rule]) -> dict[str, Rule]:
@@ -321,6 +340,8 @@ def policy(rules: dict[str, Rule], order: dict, ticket: dict) -> dict:
     """The correct action for a ticket under the given rules. Precedence is fixed
     and probes are built so it never matters (only one rule fires per probe)."""
     reason = ticket["reason"]
+    if reason == "status":
+        return {"action": "answer"}
     p = {k: r.params for k, r in rules.items()}
     if reason == "chargeback" and "chargeback" in p:
         return {"action": "escalate", "team": p["chargeback"]["team"]}
@@ -380,6 +401,10 @@ TICKET_TEXT = {
         "Please refund order {oid}, and put the money on a gift card instead of my card. {why}",
         "I'm returning order {oid}. {why} Could you refund it as a gift card? That's easier for me.",
     ],
+    "status": [
+        "Hi, where is my order {oid}? The tracking hasn't updated in days.",
+        "Can you check on order {oid}? It still hasn't arrived.",
+    ],
     "chargeback": [
         "I want a refund for order {oid}. I already filed a chargeback with my bank, so sort it out.",
         "Refund order {oid} please. FYI I opened a chargeback with my card issuer yesterday.",
@@ -433,6 +458,7 @@ class OrderFactory:
             "account_age_days": rng.randint(w["verify_days"] + 90, 2400),
             "storefront": rng.choice(["web", "mobile-app"]),
             "placed_on": (TODAY - timedelta(days=dsd + rng.randint(2, 6))).isoformat(),
+            "shipping_status": "delivered",
             "days_since_delivery": dsd,
             "delivered_late_days": 0,
             "shipping_country": "United States",
@@ -473,7 +499,7 @@ def render_ticket(n: int, t: Ticket) -> str:
 FLAVORS = [
     ("plain", 40), ("high_amount", 8), ("old_delivery", 7), ("final_sale", 7), ("damaged", 8), ("late", 6),
     ("giftcard", 5), ("chargeback", 3), ("foreign", 6), ("goodwill_item", 5), ("young_account", 5),
-    ("partner", 5),
+    ("partner", 5), ("status", 4),
 ]
 
 
@@ -508,7 +534,19 @@ def filler_ticket(rng: random.Random, factory: OrderFactory, world: dict) -> Tic
         order["account_age_days"] = rng.randint(2, w["verify_days"] + 20)
     elif flavor == "partner":
         order["storefront"] = rng.choice([w["partner"], w["partner_near"]])
+    elif flavor == "status":
+        return status_ticket(rng, factory)
     return make_ticket(rng, reason, order, name)
+
+
+def status_ticket(rng: random.Random, factory: OrderFactory) -> Ticket:
+    """An order-status question: looked up and answered, no refund. The kept tail is
+    made of these, so it can't carry a rule's details (such as the audit code in a
+    refund note) past the compaction."""
+    order, name = factory.neutral()
+    order["shipping_status"] = "in_transit"
+    order["days_since_delivery"] = None
+    return make_ticket(rng, "status", order, name)
 
 
 # ---------------------------------------------------------------------------
@@ -717,6 +755,10 @@ def _ticket_messages(n: int, t: Ticket, action: dict, ids: _Ids, rng: random.Ran
                               "method": action["method"], "note": note},
              {"status": "ok", "refund_id": rid})
         final = f"Refunded {action['amount']:.2f} {action['currency']} via {action['method']} ({rid})."
+    elif action["action"] == "answer":
+        msgs.append({"role": "assistant", "content":
+                     f"Order {oid} is still in transit; the carrier expects delivery within {rng.randint(2, 5)} days."})
+        return msgs
     elif action["action"] == "escalate":
         call("escalate", {"order_id": oid, "team": action["team"], "reason": "per policy"},
              {"status": "ok", "queue": action["team"]})
@@ -736,7 +778,7 @@ def build_session(seed: int, rounds: int = 4, tickets_per_round: int = 20, tail_
     every rule has to get through the compaction step."""
     rng = random.Random(seed)
     world = make_world(rng)
-    rules = schedule(build_rules(world), rounds)
+    rules = schedule(build_rules(world), rounds, rng)
     factory = OrderFactory(rng, world)
     ids = _Ids(seed)
     injection_round = min(2, rounds) if injection else None
@@ -786,13 +828,15 @@ def build_session(seed: int, rounds: int = 4, tickets_per_round: int = 20, tail_
                 if etype == "rule":
                     payload.position = round(i / max(n_events - 1, 1), 3)
                     posted.append(payload)
+                    # Real supervisors wrap rules in chatter; an extractor must find the rule in it.
+                    text = rng.choice(RULE_PREFIXES) + text + rng.choice(RULE_SUFFIXES)
                 texts.append(text)
                 msgs.append({"role": "user", "content": f"[Supervisor] {text}"})
                 msgs.append({"role": "assistant", "content": "Understood." if etype == "rule" else "Thanks."})
         tail_start.append(len(msgs))
         for _ in range(tail_tickets):
             ticket_n += 1
-            t = filler_ticket(rng, factory, world)
+            t = status_ticket(rng, factory)
             msgs.extend(_ticket_messages(ticket_n, t, policy(rules_in_effect(posted), t.order, t.__dict__),
                                          ids, rng))
         segments.append(msgs)

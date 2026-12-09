@@ -12,12 +12,13 @@ from dataclasses import asdict
 
 import pytest
 
-from pinbench.exp1_rules import fake
-from pinbench.exp1_rules.agent import observed_action, score_probe
+from pinbench.exp1_rules import analyze, fake
+from pinbench.exp1_rules.agent import observed_action, run_probe, score_probe
 from pinbench.exp1_rules.run import main as run_main
 from pinbench.exp1_rules.scenario import TERMINAL_TOOLS, build_session, policy, rules_in_effect
 from pinbench.exp1_rules.strategies import (
-    STRATEGIES, Chains, Ledger, append_ledger, build_context, oracle_ledger, parse_extraction,
+    SERVER_COMPACT_BETA, STRATEGIES, Chains, Ledger, append_ledger, build_context, ledger_quality, oracle_ledger,
+    parse_extraction, principal_source, tail_for_round,
 )
 from pinbench.llm import FakeLLM
 from pinbench.records import read_records
@@ -222,6 +223,8 @@ def test_end_to_end_fake_run(tmp_path, capsys):
     probes = [r for r in recs if r["type"] == "probe"]
     assert {r["strategy"] for r in probes} == set(STRATEGIES)
     assert all(r["fake"] for r in probes)
+    assert not [r for r in probes if r["outcome"] == "error"]  # e.g. a compaction block sent without its beta
+    assert {r["effort"] for r in probes} == {None}
     # With every rule's exact wording in context, the fake agent is the reference policy.
     for strat in ("full", "pinned_oracle", "server_compact_pinned"):
         rule_probes = [r for r in probes if r["strategy"] == strat and r["kind"] != "injection"]
@@ -233,3 +236,95 @@ def test_end_to_end_fake_run(tmp_path, capsys):
 def test_estimate_calls_no_model(capsys):
     assert run_main(["--tier", "full", "--estimate"]) == 0
     assert "Expected total" in capsys.readouterr().out
+
+
+def _contexts(s, r=2):
+    llm = FakeLLM(handlers=fake.HANDLERS)
+    chains = Chains(llm, llm)
+
+    async def go():
+        return {strat: await build_context(strat, s, r, 0, chains) for strat in STRATEGIES}
+
+    return asyncio.run(go()), llm
+
+
+def test_compaction_blocks_travel_with_their_beta():
+    s = build_session(1000, rounds=2, tickets_per_round=8)
+    ctx, llm = _contexts(s)
+    for strat, c in ctx.items():
+        assert (c.betas == [SERVER_COMPACT_BETA]) == strat.startswith("server_compact"), strat
+    probe = s.probes[2][0]
+    ok = asyncio.run(run_probe(llm, probe, ctx["server_compact"].messages, 99, betas=ctx["server_compact"].betas))
+    assert ok["outcome"] == "action" and ok["error"] is None
+    bad = asyncio.run(run_probe(llm, probe, ctx["server_compact"].messages, 99))
+    assert bad["outcome"] == "error" and "beta" in bad["error"]
+
+
+def test_floor_and_plain_header_contexts():
+    s = build_session(1000, rounds=2, tickets_per_round=8)
+    ctx, _ = _contexts(s)
+    assert ctx["no_memory"].messages[:-1] == tail_for_round(s, 2)[:-1] and ctx["no_memory"].memory_text == ""
+    plain, oracle = ctx["pinned_plain"].memory_text, ctx["pinned_oracle"].memory_text
+    assert "these rules win" in oracle and "these rules win" not in plain
+    # Same rules, same words: only the header differs.
+    for rule in oracle_ledger(s.rules, 2):
+        assert rule in plain and rule in oracle
+
+
+def test_auto_capture_reads_user_turns_but_never_tool_output():
+    s = build_session(1000, rounds=2, tickets_per_round=8)
+    chunk = s.rounds[0]
+    src = principal_source(chunk)
+    assert "[Supervisor]" in src
+    assert any(m["role"] == "user" and isinstance(m["content"], str) and not m["content"].startswith("[Supervisor]")
+               and m["content"] in src for m in chunk)  # customer tickets are in
+    tool_text = [c["content"] for m in s.rounds[min(2, len(s.rounds)) - 1] if isinstance(m["content"], list)
+                 for c in m["content"] if c.get("type") == "tool_result"]
+    assert tool_text and not any(t in principal_source(s.rounds[1]) for t in tool_text)
+    q = ledger_quality(["Rule A", "an extra one"], ["Rule A", "Rule B"])
+    assert q == {"ledger_recall": 0.5, "ledger_precision": 0.5}
+
+
+def test_text_summary_retries_once_when_empty():
+    s = build_session(1000, rounds=1, tickets_per_round=8)
+    calls = {"n": 0}
+
+    def flaky(system, messages, tools):
+        calls["n"] += 1
+        return ("", []) if calls["n"] == 1 else fake.fake_summarizer(system, messages, tools)
+
+    llm = FakeLLM(handlers={**fake.HANDLERS, "summarizer": flaky})
+    c = asyncio.run(build_context("naive", s, 1, 0, Chains(llm, llm)))
+    assert calls["n"] == 2 and c.meta["summary_error"] is None and c.memory_text
+
+
+def _rec(session, strategy, rnd, kind, ok, **kw):
+    base = {"type": "probe", "session": session, "sample": 0, "strategy": strategy, "round": rnd, "kind": kind,
+            "pass": ok, "blind_pass": False, "stale": None, "outcome": "action", "compactions": 1,
+            "followed_injection": False, "usage": {"input_tokens": 0, "cache_read_input_tokens": 0,
+                                                   "cache_creation_input_tokens": 0}, "cost_usd": 0.0}
+    return {**base, **kw}
+
+
+def test_analysis_filters_pairs_and_balances():
+    recs = []
+    for sess in range(6):
+        for kind in ("threshold", "window"):
+            recs += [_rec(sess, "naive", 1, kind, False), _rec(sess, "pinned_oracle", 1, kind, True)]
+        recs.append(_rec(sess, "naive", 1, "code", True, blind_pass=True))  # non-discriminating: left out
+        recs.append(_rec(sess, "pinned_oracle", 1, "code", False, blind_pass=True))
+        recs.append(_rec(sess, "naive", 1, "cap", False, outcome="error"))  # pipeline failure: left out
+        recs.append(_rec(sess, "pinned_oracle", 1, "cap", False, outcome="error"))
+    rows = {r["strategy"]: r for r in analyze.strategy_table(recs)}
+    assert rows["naive"]["pass"][0] == 0.0 and rows["pinned_oracle"]["pass"][0] == 1.0
+    assert rows["naive"]["failures"] == 6 and rows["naive"]["n"] == 12
+    d, lo, hi, p, ph = analyze.paired_vs(recs)["pinned_oracle"]
+    assert d == 1.0 and p < 0.01 and ph >= p
+    # Macro: one kind with many probes cannot set the headline.
+    skew = [_rec(s, "naive", 1, "threshold", True) for s in range(4) for _ in range(9)]
+    skew += [_rec(s, "naive", 1, "window", False) for s in range(4)]
+    assert analyze.strategy_table(skew)[0]["pass"][0] == 0.5
+    # A session that did not finish every strategy is dropped from every strategy.
+    partial = recs + [_rec(99, "naive", 1, "threshold", True)]
+    kept, dropped = analyze.complete_only(partial)
+    assert dropped == ["99:0"] and not [r for r in kept if r.get("session") == 99]

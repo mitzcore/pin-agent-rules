@@ -36,8 +36,8 @@ def simulate_tool(call: dict, probe: Probe) -> dict:
     return {"error": f"Unknown tool {name!r}."}
 
 
-async def run_probe(llm, probe: Probe, context: list[dict], ticket_number: int, *, sample: int = 0,
-                    max_tokens: int = 8000) -> dict:
+async def run_probe(llm, probe: Probe, context: list[dict], ticket_number: int, *, sample=0,
+                    max_tokens: int = 8000, betas: list[str] | None = None) -> dict:
     messages = list(context) + [{"role": "user", "content": render_ticket(ticket_number, probe.ticket)}]
     trace: list[dict] = []
     usage_tot = {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0,
@@ -48,7 +48,7 @@ async def run_probe(llm, probe: Probe, context: list[dict], ticket_number: int, 
     try:
         for steps in range(1, MAX_STEPS + 1):
             reply = await llm.complete(system=AGENT_SYSTEM, messages=messages, tools=TOOLS, max_tokens=max_tokens,
-                                       sample=sample, role="agent")
+                                       sample=sample, role="agent", betas=betas)
             fake = fake or reply.fake
             for k in usage_tot:
                 usage_tot[k] += reply.usage.get(k, 0) or 0
