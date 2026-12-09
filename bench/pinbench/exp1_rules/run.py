@@ -170,6 +170,14 @@ async def run(args) -> int:
     agent_llm = make_llm(args.agent_model, fake=args.fake, budget=budget, cache=cache, handlers=HANDLERS, **kw)
     summ_llm = make_llm(args.summarizer_model, fake=args.fake, budget=budget, cache=cache, handlers=HANDLERS, **kw)
     extr_llm = make_llm(args.extractor_model, fake=args.fake, budget=budget, cache=cache, handlers=HANDLERS, **kw)
+    if not args.fake:  # free credential and model check before anything is spent
+        try:
+            for model, llm in {args.agent_model: agent_llm, args.summarizer_model: summ_llm,
+                               args.extractor_model: extr_llm}.items():
+                await llm.preflight()
+        except RuntimeError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
     chains = Chains(summ_llm, extr_llm)
     sessions = sessions_for(args)
 

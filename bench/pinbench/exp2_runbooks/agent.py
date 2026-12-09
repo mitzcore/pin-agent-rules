@@ -141,8 +141,8 @@ CONDITIONS: dict[str, Condition] = {
 
 def system_prompt(condition: Condition, max_steps: int = DEFAULT_MAX_STEPS) -> str:
     parts = [
-        "You are an on-call assistant. An engineer will ask you about an alert for one of the company's "
-        "services. Use your tools to find the answer."
+        ("You are an on-call assistant. An engineer will ask you about an alert for one of the company's "
+         "services. Use your tools to find the answer.")
     ]
     if set(WIKI_TOOLS) <= set(condition.tools):
         parts.append("You can search and read the team wiki with `search_wiki` and `read_wiki`.")

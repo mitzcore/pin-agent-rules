@@ -11,8 +11,6 @@ import json
 
 import pytest
 
-from pinbench.llm import FakeLLM
-from pinbench.records import read_records
 from pinbench.exp2_runbooks import run as run_mod
 from pinbench.exp2_runbooks.agent import (
     CONDITIONS,
@@ -29,6 +27,8 @@ from pinbench.exp2_runbooks.fake import FAKE_HANDLERS
 from pinbench.exp2_runbooks.questions import make_questions
 from pinbench.exp2_runbooks.scoring import SCORE_FIELDS, normalize_command, score_answer
 from pinbench.exp2_runbooks.wiki import build_wiki
+from pinbench.llm import FakeLLM
+from pinbench.records import read_records
 
 SERVICES = 8
 PER_SERVICE = 2
@@ -302,7 +302,9 @@ def test_real_client_request_shape_offline(tmp_path, monkeypatch):
     assert out.submitted and score_answer(q, out.command, out.threshold)["correct_both"]
     assert len(requests) == 3 and budget.calls == 3
     for r in requests:
-        assert set(r) == {"model", "max_tokens", "system", "messages", "tools"}  # no tool_choice/sampling/thinking
+        # No tool_choice, sampling or thinking parameters; automatic prompt caching only.
+        assert set(r) == {"model", "max_tokens", "system", "messages", "tools", "cache_control"}
+        assert r["cache_control"] == {"type": "ephemeral"}
         assert MAP_VERIFY_INSTRUCTION in r["system"]
         assert [t["name"] for t in r["tools"]] == ["search_wiki", "read_wiki", "search_sources", "read_source",
                                                    "submit_answer"]

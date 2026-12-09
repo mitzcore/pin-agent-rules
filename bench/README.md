@@ -66,6 +66,23 @@ Every `pinned_*` strategy reuses the naive summary request for request, so `pinn
 
 **Statistics.** Probes from one session share a compacted context, so 95% intervals come from a bootstrap over sessions, and strategy differences are paired by session.
 
+## Experiment 2 in one page
+
+**The world.** An on-call runbook corpus: 40 services, each with two alerts, a threshold and an exact remediation command (`kubectl rollout undo deployment/payments-api -n prod --to-revision=41`). Near-miss services sit side by side (payments-api, payment-api, payouts-api) with look-alike numbers (906 vs 609 ms, revision 41 vs 14).
+
+**The compressor.** The model writes a concise wiki from the runbooks, 5 at a time, linking each entry to its source page. Then 20% of the runbooks change: every threshold and one command argument on each changed page. Questions are scored against the current runbooks.
+
+**The conditions.** The agent answers through `submit_answer(command, threshold)` with up to 10 tool calls.
+
+| condition | tools | instruction |
+|---|---|---|
+| `wiki_only` | search and read the wiki | neutral |
+| `search_only` | BM25 search and read the source runbooks | neutral |
+| `both` | all four | neutral |
+| `map_verify` | all four | "use the wiki to find the runbook, then confirm exact values in the source" |
+
+`both` vs `map_verify` separates having the source from being told to check it. Scoring is exact match on the command (after whitespace and quote normalization) and numeric equality on the threshold, with `stale` (answered with the pre-change value) and `near_miss` (answered with a sibling service's value) flags.
+
 ## Running it
 
 ```bash
@@ -76,11 +93,15 @@ python -m pinbench.exp1_rules.run --tier smoke --estimate     # expected tokens 
 python -m pinbench.exp1_rules.run --tier smoke --fake         # offline plumbing check, watermarked
 python -m pytest -q tests                                    # offline checks
 
-export ANTHROPIC_API_KEY=...                                  # or: ant auth login
+ant auth login                                                # or: export ANTHROPIC_API_KEY=...
 python -m pinbench.exp1_rules.run --tier smoke                # ~$0.40 on Haiku 5.5
 python -m pinbench.exp1_rules.run --tier pilot --max-usd 70   # ~$58 on Sonnet 5.5
-python -m pinbench.report --exp1 results/exp1/pilot.jsonl     # REPORT.md + figures
+python -m pinbench.exp2_runbooks.run --estimate              # ~$17 on Opus 5.5 at the default size
+python -m pinbench.exp2_runbooks.run --services 10 --max-usd 10 --out results/exp2/pilot.jsonl
+python -m pinbench.report --exp1 results/exp1/pilot.jsonl --exp2 results/exp2/pilot.jsonl   # REPORT.md + figures
 ```
+
+For offline runs of Exp 2, name the output `*-fake.jsonl` (for example `--fake --out results/exp2/run-fake.jsonl`) so it stays out of git. Exp 2 needs Python 3.11 or later.
 
 | tier | sessions x rounds | model | estimate |
 |---|---|---|---|
@@ -88,7 +109,7 @@ python -m pinbench.report --exp1 results/exp1/pilot.jsonl     # REPORT.md + figu
 | pilot | 8 x 4 | claude-sonnet-5-5 | ~$58 |
 | full | 30 x 4 | claude-opus-5-5 | ~$430 |
 
-Estimates come from the generated sessions (`--estimate`); real runs record exact usage. `--max-usd` (default $25) is a hard cap checked before every call; in-flight calls can overshoot it by a few cents. Every request is cached on disk by its exact content, so a rerun or a raised cap never pays twice. Flags override any tier: `--model`, `--agent-model`, `--summarizer-model`, `--sessions`, `--rounds`, `--strategies`, `--samples`, `--effort`.
+Estimates come from the generated sessions (`--estimate`); real runs record exact usage. `--max-usd` is a hard cap: every call reserves a conservative estimate of its cost before it starts, so concurrent calls can't jointly run past it. A free credential and model check runs before anything is spent. Every request is cached on disk by its exact content, so a rerun or a raised cap never pays twice. Flags override any tier: `--model`, `--agent-model`, `--summarizer-model`, `--sessions`, `--rounds`, `--strategies`, `--samples`, `--effort`.
 
 **Outputs.** `results/exp1/<tier>.jsonl` holds one record per probe (expected answer, observed tool calls, pass, stale, near miss, tokens, cost) and per compacted context (which rules' key facts survived). `*.contexts.jsonl` holds every summary and ledger, so any number can be traced to the text behind it. `*.meta.json` holds the configuration and git commit.
 

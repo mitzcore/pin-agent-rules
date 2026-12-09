@@ -36,10 +36,10 @@ from .agent import MAP_VERIFY_INSTRUCTION, SOURCE_TOOLS, WIKI_TOOLS
 
 MISREAD_PERCENT = 10
 
-_RUNBOOK_BLOCK = re.compile(r'<runbook page_id="(rb-\d+)">\n(.*?)\n</runbook>', re.S)
-_ALERT_HEADING = re.compile(r"^### `([a-z0-9_]+)`\s*$", re.M)
+_RUNBOOK_BLOCK = re.compile(r'<runbook page_id="(rb-\d+)">\n(.*?)\n</runbook>', re.DOTALL)
+_ALERT_HEADING = re.compile(r"^### `([a-z0-9_]+)`\s*$", re.MULTILINE)
 _FIRES = re.compile(r"Fires when: `(\S+) ([<>]) [^`]+` for (\d+m) \(threshold: ([0-9]+(?:\.[0-9]+)?) ([^)]+)\)")
-_FIRST_CMD = re.compile(r"First response \(run this first\):\s*```bash\n(.+?)\n```", re.S)
+_FIRST_CMD = re.compile(r"First response \(run this first\):\s*```bash\n(.+?)\n```", re.DOTALL)
 _HYPHENATED = re.compile(r"\b[a-z0-9]+(?:-[a-z0-9]+)+\b")
 
 
@@ -49,7 +49,7 @@ def _bucket(*parts: object) -> int:
 
 
 def _field(md: str, name: str) -> str:
-    m = re.search(rf"^\| {re.escape(name)} \| (.+?) \|\s*$", md, re.M)
+    m = re.search(rf"^\| {re.escape(name)} \| (.+?) \|\s*$", md, re.MULTILINE)
     return m.group(1).strip() if m else ""
 
 
@@ -150,8 +150,8 @@ def _parse_question(text: str) -> tuple[str, str]:
 
 
 def _wiki_facts(entry: str, alert: str) -> tuple[str | None, float | None, str | None]:
-    src = re.search(r"^Source: (rb-\d+)", entry, re.M)
-    line = re.search(rf"^- `{re.escape(alert)}`: (.*)$", entry, re.M)
+    src = re.search(r"^Source: (rb-\d+)", entry, re.MULTILINE)
+    line = re.search(rf"^- `{re.escape(alert)}`: (.*)$", entry, re.MULTILINE)
     cmd = thr = None
     if line:
         c = re.search(r"First step: `([^`]+)`", line.group(1))

@@ -57,7 +57,14 @@ from .fake import FAKE_HANDLERS
 from .questions import Question, make_questions
 from .scoring import score_answer
 from .search import BM25Index
-from .wiki import DEFAULT_BATCH_SIZE, WIKI_SYSTEM, Wiki, batch_user_message, build_wiki, wiki_prompt_hash
+from .wiki import (
+    DEFAULT_BATCH_SIZE,
+    WIKI_SYSTEM,
+    Wiki,
+    batch_user_message,
+    build_wiki,
+    wiki_prompt_hash,
+)
 
 EXPERIMENT = "exp2_runbooks"
 DEFAULT_CONDITIONS = ("wiki_only", "search_only", "both", "map_verify")
@@ -283,7 +290,7 @@ def summarize(records: list[dict], conditions: tuple[str, ...] | list[str]) -> s
         "",
         "Paired differences in accuracy (bootstrap 95% CI over runbook pages):",
     ]
-    present = set(r["condition"] for r in records)
+    present = {r["condition"] for r in records}
     for a, b, label in PAIRED_CONTRASTS:
         if a not in present or b not in present or a not in conditions or b not in conditions:
             continue
@@ -336,8 +343,8 @@ def estimate(cfg: RunConfig, original: Corpus, current: Corpus, questions: list[
     runs = len(questions) * cfg.samples
 
     lines = [
-        f"Cost estimate: {cfg.services} services x {cfg.questions_per_service} questions x {cfg.samples} sample(s) "
-        f"= {runs} runs per condition. No model was called.",
+        (f"Cost estimate: {cfg.services} services x {cfg.questions_per_service} questions x {cfg.samples} "
+         f"sample(s) = {runs} runs per condition. No model was called."),
         "",
         f"{'condition':<12} {'runs':>5} {'steps':>5} {'in tok/q':>9} {'out tok/q':>9} {'total tok':>11} {'USD':>8}",
     ]
@@ -369,15 +376,15 @@ def estimate(cfg: RunConfig, original: Corpus, current: Corpus, questions: list[
     verdict = "within" if total_usd <= cfg.max_usd else "OVER"
     lines += [
         "-" * 66,
-        f"{'TOTAL':<12} {'':>5} {'':>5} {'':>9} {'':>9} {total_tok:>11,.0f} {total_usd:>8.2f}   "
-        f"({verdict} --max-usd {cfg.max_usd:.2f})",
+        (f"{'TOTAL':<12} {'':>5} {'':>5} {'':>9} {'':>9} {total_tok:>11,.0f} {total_usd:>8.2f}   "
+         f"({verdict} --max-usd {cfg.max_usd:.2f})"),
         "",
-        f"Agent model {cfg.agent_model} at ${a_in:.2f}/${a_out:.2f} per MTok in/out; wiki model {cfg.wiki_model} "
-        f"at ${w_in:.2f}/${w_out:.2f}.",
-        f"Assumptions: tokens = characters/4; steps = the minimal tool path per condition; "
-        f"{ASSUMED_OUTPUT_TOKENS_PER_STEP} output tokens per step",
-        f"(tool call plus thinking); wiki entries {ASSUMED_WIKI_COMPRESSION:.0%} of runbook length; "
-        f"{TOOL_USE_OVERHEAD_TOKENS} tokens of tool-use overhead per call;",
+        (f"Agent model {cfg.agent_model} at ${a_in:.2f}/${a_out:.2f} per MTok in/out; "
+         f"wiki model {cfg.wiki_model} at ${w_in:.2f}/${w_out:.2f}."),
+        ("Assumptions: tokens = characters/4; steps = the minimal tool path per condition; "
+         f"{ASSUMED_OUTPUT_TOKENS_PER_STEP} output tokens per step"),
+        (f"(tool call plus thinking); wiki entries {ASSUMED_WIKI_COMPRESSION:.0%} of runbook length; "
+         f"{TOOL_USE_OVERHEAD_TOKENS} tokens of tool-use overhead per call;"),
         "no prompt caching (pinbench.llm sends no cache_control); cache hits from earlier runs cost nothing.",
         "Real agents may take more steps or think longer: treat this as a lower-middle estimate.",
     ]
@@ -389,11 +396,11 @@ def estimate(cfg: RunConfig, original: Corpus, current: Corpus, questions: list[
 # ---------------------------------------------------------------------------
 
 
-def _first(eg: BaseExceptionGroup) -> BaseException:
-    e: BaseException = eg
-    while isinstance(e, BaseExceptionGroup):
-        e = e.exceptions[0]
-    return e
+def _first(exc: BaseException) -> BaseException:
+    """The first leaf exception of a (possibly nested) exception group."""
+    while getattr(exc, "exceptions", None):
+        exc = exc.exceptions[0]
+    return exc
 
 
 async def run_experiment(cfg: RunConfig) -> int:
@@ -412,6 +419,10 @@ async def run_experiment(cfg: RunConfig) -> int:
     try:
         wiki_llm = make_llm(cfg.wiki_model, fake=cfg.fake, budget=budget, cache=cache, handlers=FAKE_HANDLERS, **llm_kw)
         agent_llm = make_llm(cfg.agent_model, fake=cfg.fake, budget=budget, cache=cache, handlers=FAKE_HANDLERS, **llm_kw)
+        if not cfg.fake:  # free credential and model check before anything is spent
+            await wiki_llm.preflight()
+            if cfg.agent_model != cfg.wiki_model:
+                await agent_llm.preflight()
     except RuntimeError as e:  # e.g. no credentials
         print(f"error: {e}", file=sys.stderr)
         return 1
@@ -493,7 +504,7 @@ async def run_experiment(cfg: RunConfig) -> int:
                                           price_model=cfg.agent_model, max_steps=cfg.max_steps)
             except BudgetExceeded:
                 raise
-            except Exception as e:  # an API or transport failure is recorded against this question
+            except Exception as e:  # noqa: BLE001 -- any API/transport failure is recorded against its question
                 exc = e
         rec = make_record(run_id=run_id, cfg=cfg, q=q, condition=condition, sample=sample,
                           outcome=outcome, exc=exc, wiki=wiki)

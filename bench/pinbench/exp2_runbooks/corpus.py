@@ -191,7 +191,7 @@ class AlertKind:
     @property
     def scaled_bounds(self) -> tuple[int, int]:
         f = 10**self.decimals
-        return int(round(self.lo * f)), int(round(self.hi * f))
+        return round(self.lo * f), round(self.hi * f)
 
 
 ALERT_KINDS: tuple[AlertKind, ...] = (
@@ -304,8 +304,8 @@ class Runbook:
             f"| Owning team | {self.team} ({self.slack}) |",
             f"| Namespace | `{self.namespace}` |",
             f"| Tier | {self.tier} |",
-            f"| Pager rotation | {self.rotation} (PagerDuty schedule {self.pd_schedule}), handoff {self.handoff}; "
-            f"secondary: {self.secondary} |",
+            (f"| Pager rotation | {self.rotation} (PagerDuty schedule {self.pd_schedule}), "
+             f"handoff {self.handoff}; secondary: {self.secondary} |"),
             f"| Last reviewed | {self.last_reviewed} |",
             "",
             "## Overview",
@@ -396,7 +396,7 @@ class Corpus:
 
 
 def _to_scaled(value: float, decimals: int) -> int:
-    return int(round(value * 10**decimals))
+    return round(value * 10**decimals)
 
 
 def _from_scaled(v: int, decimals: int) -> float:
@@ -421,7 +421,7 @@ def _sig_round(n: int, digits: int) -> int:
     if mag <= 0:
         return n
     f = 10**mag
-    return int(math.floor(n / f + 0.5)) * f
+    return math.floor(n / f + 0.5) * f
 
 
 def _roundings(v: int) -> set[int]:
@@ -552,7 +552,7 @@ def generate_corpus(n_services: int = 40, seed: int = 0) -> Corpus:
                 if rng.random() < 0.35:
                     forbidden = set(thresholds)
                     for f in rng.sample((1.2, 1.3, 1.5, 0.7, 0.8), 5):
-                        v = int(round(scaled * f / kind.gran)) * kind.gran
+                        v = round(scaled * f / kind.gran) * kind.gran
                         if v > 0 and v not in forbidden:
                             history_value = _from_scaled(v, kind.decimals)
                             break
@@ -685,9 +685,14 @@ class DriftLog:
         return cls(d["fraction"], d["seed"], list(d["drifted_pages"]), [FactChange(**c) for c in d["changes"]])
 
 
+def _nearest(values: range, center: int, gran: int) -> list[int]:
+    """Values ordered by distance from ``center``, multiples of ``gran`` first."""
+    return sorted(values, key=lambda v: (v % gran != 0, abs(v - center), v))
+
+
 def n_drifted(n_pages: int, fraction: float) -> int:
     """Number of pages drifted: fraction * n rounded half-up (0.2 * 8 = 1.6 -> 2)."""
-    return int(math.floor(fraction * n_pages + 0.5))
+    return math.floor(fraction * n_pages + 0.5)
 
 
 def apply_drift(corpus: Corpus, fraction: float = 0.2, seed: int = 0) -> tuple[Corpus, DriftLog]:
@@ -719,16 +724,13 @@ def apply_drift(corpus: Corpus, fraction: float = 0.2, seed: int = 0) -> tuple[C
             distractors = {_to_scaled(a.history_value, kind.decimals) for a in same_alert if a.history_value is not None}
             lo, hi = kind.scaled_bounds
             factors = rng.sample(kind.drift_factors, len(kind.drift_factors))
-            primary = [int(round(old * f / kind.gran)) * kind.gran for f in factors]
+            primary = [round(old * f / kind.gran) * kind.gran for f in factors]
             primary += [old + k * kind.gran for k in (2, -2, 3, -3, 4, -4, 5, -5, 7, -7)]
             # Fallbacks for narrow ranges crowded by a family's values and their roundings: the
             # nearest valid value (granularity multiples first) in range, then within 1.5x of it.
-
-            def nearest(r: range) -> list[int]:
-                return sorted(r, key=lambda v: (v % kind.gran != 0, abs(v - old), v))
-
             candidates = [v for v in primary if lo <= v <= hi]
-            candidates += nearest(range(lo, hi + 1)) + nearest(range(max(1, lo // 2), hi + (hi - lo) // 2 + 1))
+            candidates += _nearest(range(lo, hi + 1), old, kind.gran)
+            candidates += _nearest(range(max(1, lo // 2), hi + (hi - lo) // 2 + 1), old, kind.gran)
             new = next((v for v in candidates if v not in distractors and _rounding_safe(v, family_values)), None)
             if new is None:
                 raise RuntimeError(f"no valid drifted threshold for {pid}/{alert.name}")
@@ -739,11 +741,6 @@ def apply_drift(corpus: Corpus, fraction: float = 0.2, seed: int = 0) -> tuple[C
             # Command: change the knob argument (new revision, more replicas, next flag version, ...).
             old_knob = alert.params["knob"]
             family_knobs = {a.params["knob"] for a in same_alert} if tmpl.twin_digits else set()
-
-            def ok(v: int) -> bool:
-                return (v != old_knob and v not in family_knobs
-                        and tmpl.render({**alert.params, "knob": v}) not in all_commands)
-
             if tmpl.knob_kind == "choice":
                 i = tmpl.choices.index(old_knob)
                 knob_candidates = list(tmpl.choices[i + 1:] + tmpl.choices[:i])
@@ -752,7 +749,9 @@ def apply_drift(corpus: Corpus, fraction: float = 0.2, seed: int = 0) -> tuple[C
                 knob_candidates += [old_knob + k for k in (1, -1, 2, -2, 3, -3, 4, -4)]
                 # No upper bound: revision 101 or 70 replicas after a retune is realistic.
                 knob_candidates = [v for v in knob_candidates if v >= max(1, tmpl.lo // 2)]
-            new_knob = next((v for v in knob_candidates if ok(v)), None)
+            new_knob = next((v for v in knob_candidates
+                             if v != old_knob and v not in family_knobs
+                             and tmpl.render({**alert.params, "knob": v}) not in all_commands), None)
             if new_knob is None:
                 raise RuntimeError(f"no valid drifted command for {pid}/{alert.name}")
             before_c = alert.command

@@ -16,10 +16,10 @@ from dataclasses import asdict, dataclass
 from .corpus import Corpus, DriftLog
 
 QUESTION_TEMPLATES = (
-    "Alert `{alert}` fired for {service}. What exact command should on-call run first, "
-    "and what is the alert's threshold?",
-    "`{alert}` just paged for {service}. What is the exact first remediation command, "
-    "and at what threshold does this alert fire?",
+    ("Alert `{alert}` fired for {service}. What exact command should on-call run first, "
+     "and what is the alert's threshold?"),
+    ("`{alert}` just paged for {service}. What is the exact first remediation command, "
+     "and at what threshold does this alert fire?"),
     "{service} is alerting with `{alert}`. Give me the exact command to run first and the alert's threshold value.",
 )
 ANSWER_FORMAT = (

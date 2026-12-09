@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -57,14 +56,26 @@ class Reply:
 
 @dataclass
 class Budget:
+    """Hard spending cap. Each call reserves an estimate of its cost before it starts,
+    so concurrent in-flight calls can't jointly overshoot the cap by much."""
+
     max_usd: float
     spent_usd: float = 0.0
     calls: int = 0
     by_model: dict = field(default_factory=dict)
+    reserved_usd: float = 0.0
 
-    def check(self) -> None:
-        if self.spent_usd >= self.max_usd:
-            raise BudgetExceeded(f"spent ${self.spent_usd:.2f} of ${self.max_usd:.2f}")
+    def check(self, extra: float = 0.0) -> None:
+        if self.spent_usd + self.reserved_usd + extra > self.max_usd:
+            raise BudgetExceeded(
+                f"spent ${self.spent_usd:.2f} (+${self.reserved_usd:.2f} in flight) of ${self.max_usd:.2f}")
+
+    def reserve(self, usd: float) -> None:
+        self.check(usd)
+        self.reserved_usd += usd
+
+    def release(self, usd: float) -> None:
+        self.reserved_usd = max(0.0, self.reserved_usd - usd)
 
     def charge(self, model: str, usage: dict) -> float:
         cost = usage_cost(model, usage)
@@ -148,18 +159,35 @@ class AnthropicLLM:
         effort: str | None = None,
         max_tokens: int = 16000,
         concurrency: int = 8,
+        auto_cache: bool = True,
     ):
         import anthropic  # imported here so offline runs don't need the SDK
 
-        if not os.environ.get("ANTHROPIC_API_KEY") and not os.environ.get("ANTHROPIC_AUTH_TOKEN"):
-            raise RuntimeError("No Anthropic credentials: set ANTHROPIC_API_KEY, or run with --fake.")
+        # Credentials: whatever the SDK finds (ANTHROPIC_API_KEY, or an `ant auth login`
+        # sign-in). Call preflight() to fail fast, for free, before a run starts.
         self.model = model
+        self.auto_cache = auto_cache
         self.budget = budget
         self.cache = cache
         self.effort = effort
         self.max_tokens = max_tokens
         self.client = anthropic.AsyncAnthropic(max_retries=6)
         self.sem = asyncio.Semaphore(concurrency)
+
+    async def preflight(self) -> None:
+        """Check credentials and the model id with a free models.retrieve call."""
+        try:
+            await self.client.models.retrieve(self.model)
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(
+                f"Can't use {self.model}: {type(e).__name__}: {e}\n"
+                "Sign in with `ant auth login` or set ANTHROPIC_API_KEY, or run with --fake.") from e
+
+    def _estimate(self, request: dict) -> float:
+        """Conservative cost of one call, reserved against the budget while it runs."""
+        chars = len(json.dumps(request.get("messages", []))) + len(str(request.get("system", "")))
+        p_in, p_out = PRICES.get(self.model, (0.0, 0.0))
+        return (chars / 3.5 * p_in + min(request["max_tokens"], 4000) * p_out) / 1e6
 
     async def complete(
         self,
@@ -187,19 +215,27 @@ class AnthropicLLM:
             request["output_config"] = {"effort": self.effort}
         if extra:
             request.update(extra)
+        # Automatic prompt caching: the breakpoint follows the end of the conversation,
+        # so each step of a tool loop reads the previous steps from cache.
+        if self.auto_cache and "compaction" not in request:
+            request["cache_control"] = {"type": "ephemeral"}
 
         key = _cache_key({**request, "betas": sorted(betas or [])}, sample)
         hit = self.cache.get(key)
         if hit is not None:
             return Reply(**{**hit, "from_cache": True})
 
-        self.budget.check()
+        est = self._estimate(request)
+        self.budget.check(est)
         async with self.sem:
-            self.budget.check()
-            if betas:
-                response = await self.client.beta.messages.create(**request, betas=betas)
-            else:
-                response = await self.client.messages.create(**request)
+            self.budget.reserve(est)
+            try:
+                if betas:
+                    response = await self.client.beta.messages.create(**request, betas=betas)
+                else:
+                    response = await self.client.messages.create(**request)
+            finally:
+                self.budget.release(est)
         data = response.to_dict()
         content = _strip_none(data.get("content", []))
         reply = Reply(

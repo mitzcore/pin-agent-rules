@@ -84,9 +84,9 @@ def parse_batch(text: str, pages: list[Runbook], batch: int) -> list[WikiEntry]:
     from a heading that is exactly a batch service name. Unlinked entries are kept
     (they are part of the wiki an agent would see) with ``source_page_id=None``.
     """
-    headings = list(re.finditer(r"^##[ \t]+(.+?)[ \t]*$", text, re.M))
+    headings = list(re.finditer(r"^##[ \t]+(.+?)[ \t]*$", text, re.MULTILINE))
     if not headings:  # tolerate a writer that used another heading level
-        headings = list(re.finditer(r"^#{1,4}[ \t]+(.+?)[ \t]*$", text, re.M))
+        headings = list(re.finditer(r"^#{1,4}[ \t]+(.+?)[ \t]*$", text, re.MULTILINE))
     by_id = {p.page_id: p for p in pages}
     by_name = {p.service.lower(): p for p in pages}
     entries = []
